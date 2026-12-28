@@ -5,17 +5,6 @@ const DEFAULT_TARGET = (process.env.TARGET_DOMAIN || 'https://taraftarium24bjk43
 const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 60000);
 const cache = new Map();
 
-const YASAKLI_KELIMELER = [
-    'gizlilik', 'iletisim', 'anasayfa', 'reklam', 'bonus', 'casino', 'slot',
-    'bahis', 'freespin', 'deneme', 'yatirim', 'cekilis', 'giris', 'twitter',
-    'telegram', 'app', 'indir', 'hakkimizda', 'etiket', 'iletiket', 'kategori',
-    'cookie', 'copyright', 'taraftarium', 'canli mac izle', 'sponsor', 'promo',
-    'aff', 'promosyon', 'spor bahis', 'spor bahisleri'
-];
-
-const REKLAM_URL_DESENI = /(?:\/go\/|\/out\/|\/clk|aff=|affiliate|banner|popup|popunder|doubleclick|googlesyndication|adserver|vast|vpaid|ima3|preroll|midroll|postroll|ads\.|bet|slot|casino|bonus)/i;
-const AD_SEGMENT_DESENI = /(?:\/ads?\/|preroll|midroll|postroll|bumper|commercial|sponsor|ad[-_]?segment|doubleclick|googlesyndication)/i;
-
 function normalizeDomain(raw) {
     if (!raw) return DEFAULT_TARGET;
     try {
@@ -70,86 +59,44 @@ function normalizeText(str) {
         .replace(/ç/g, 'c');
 }
 
-function reklamMi(title = '', href = '') {
-    const t = normalizeText(title);
-    const u = String(href).toLowerCase();
-    return YASAKLI_KELIMELER.some((k) => t.includes(k)) || REKLAM_URL_DESENI.test(u);
-}
-
 function makeProxyUrl(targetUrl, referer, kind = 'auto') {
     return `/?proxyM3u8=1&kind=${kind}&url=${encodeURIComponent(targetUrl)}&referer=${encodeURIComponent(referer)}`;
 }
 
 function extractM3u8Candidates(text, baseUrl) {
     const found = new Set();
-    const raw = String(text || '');
+    const raw = String(text || '').replace(/\\\//g, '/');
 
-    // 1. Doğrudan .m3u8 URL'leri (escaped slash dahil)
-    const unescaped = raw.replace(/\\\//g, '/');
-    for (const m of unescaped.matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/gi)) {
+    for (const m of raw.matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/gi)) {
         found.add(m[0]);
     }
-
-    // 2. Relative .m3u8 yolları
-    for (const m of unescaped.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)(?:["'])/gi)) {
+    for (const m of raw.matchAll(/(?:["'])(\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)(?:["'])/gi)) {
         const resolved = resolveUrl(m[1], baseUrl);
         if (resolved) found.add(resolved);
     }
-
-    // 3. Base64 içinde gizlenmiş .m3u8 URL'leri
-    for (const m of raw.matchAll(/[A-Za-z0-9+/=]{24,}/g)) {
-        try {
-            const decoded = Buffer.from(m[0], 'base64').toString('utf8');
-            for (const u of decoded.matchAll(/https?:\/\/[^\s"'<>]+\.m3u8(?:\?[^\s"'<>]*)?/gi)) {
-                found.add(u[0]);
-            }
-        } catch {
-            // geçersiz base64
-        }
-    }
-
-    return [...found].filter((u) => !REKLAM_URL_DESENI.test(u));
+    return [...found];
 }
 
 function rewriteM3u8Playlist(manifestText, manifestUrl, referer) {
     const lines = String(manifestText || '').split(/\r?\n/);
     const out = [];
-    let skipNextUri = false;
 
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
+    for (const line of lines) {
         const trimmed = line.trim();
-
-        if (trimmed.startsWith('#EXT-X-CUE-OUT') || trimmed.startsWith('#EXT-X-DATERANGE')) {
-            skipNextUri = true;
-            continue;
-        }
-        if (trimmed.startsWith('#EXT-X-CUE-IN')) {
-            skipNextUri = false;
-            continue;
-        }
-
-        // Key / Map URI'lerini de proxy'le
         if (trimmed.startsWith('#') && trimmed.includes('URI="')) {
-            const rewrittenTag = trimmed.replace(/URI="([^"]+)"/g, (_, uri) => {
-                const abs = resolveUrl(uri, manifestUrl) || uri;
-                return `URI="${makeProxyUrl(abs, referer, 'seg')}"`;
-            });
-            out.push(rewrittenTag);
+            out.push(
+                trimmed.replace(/URI="([^"]+)"/g, (_, uri) => {
+                    const abs = resolveUrl(uri, manifestUrl) || uri;
+                    return `URI="${makeProxyUrl(abs, referer, 'seg')}"`;
+                })
+            );
             continue;
         }
-
         if (trimmed.startsWith('#') || !trimmed) {
             out.push(line);
             continue;
         }
-
         const resolved = resolveUrl(trimmed, manifestUrl) || trimmed;
-        if (skipNextUri || AD_SEGMENT_DESENI.test(resolved)) {
-            skipNextUri = false;
-            continue;
-        }
-
         const isNestedPlaylist = /\.m3u8(\?|$)/i.test(resolved);
         out.push(makeProxyUrl(resolved, referer, isNestedPlaylist ? 'm3u8' : 'seg'));
     }
@@ -157,38 +104,37 @@ function rewriteM3u8Playlist(manifestText, manifestUrl, referer) {
     return out.join('\n');
 }
 
-async function resolveM3u8FromPage(pageUrl, activeDomain, depth = 0) {
+async function resolveStreamFromPage(pageUrl, activeDomain, depth = 0) {
     const headers = buildHeaders(activeDomain, `${activeDomain}/`);
     const resp = await axios.get(pageUrl, { headers, timeout: 9000 });
     const html = String(resp.data || '');
 
-    // 1. Sayfa ve script/base64 içinden doğrudan .m3u8 ara
-    const directCandidates = extractM3u8Candidates(html, pageUrl);
-    if (directCandidates.length > 0) {
-        return { m3u8Url: directCandidates[0], candidates: directCandidates, resolvedFrom: pageUrl };
+    const m3u8Candidates = extractM3u8Candidates(html, pageUrl);
+    if (m3u8Candidates.length > 0) {
+        return { type: 'hls', streamUrl: m3u8Candidates[0], candidates: m3u8Candidates, resolvedFrom: pageUrl };
     }
 
-    // 2. Tek kademe reklam-filtresiz iframe içine bak
+    const $ = cheerio.load(html);
+    const iframeUrls = [];
+    $('iframe').each((_, el) => {
+        const src = $(el).attr('src') || $(el).attr('data-src');
+        const abs = resolveUrl(src, pageUrl);
+        if (abs) iframeUrls.push(abs);
+    });
+
     if (depth < 1) {
-        const $ = cheerio.load(html);
-        const iframeUrls = [];
-
-        $('iframe').each((_, el) => {
-            const style = String($(el).attr('style') || '').toLowerCase();
-            if (style.includes('display:none') || style.includes('visibility:hidden')) return;
-            const src = $(el).attr('src') || $(el).attr('data-src');
-            const abs = resolveUrl(src, pageUrl);
-            if (abs && !REKLAM_URL_DESENI.test(abs)) iframeUrls.push(abs);
-        });
-
         for (const iframeUrl of iframeUrls.slice(0, 3)) {
             try {
-                const nested = await resolveM3u8FromPage(iframeUrl, activeDomain, depth + 1);
-                if (nested && nested.m3u8Url) return nested;
+                const nested = await resolveStreamFromPage(iframeUrl, activeDomain, depth + 1);
+                if (nested?.type === 'hls') return nested;
             } catch {
-                // sonraki iframe'i dene
+                // sonraki iframe
             }
         }
+    }
+
+    if (iframeUrls.length > 0) {
+        return { type: 'iframe', streamUrl: iframeUrls[0], candidates: iframeUrls, resolvedFrom: pageUrl };
     }
 
     return null;
@@ -203,20 +149,15 @@ module.exports = async (req, res) => {
         'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
     );
 
-    if (req.method === 'OPTIONS') {
-        return res.status(200).end();
-    }
+    if (req.method === 'OPTIONS') return res.status(200).end();
 
     const activeDomain = normalizeDomain(req.query.domain);
     const headers = buildHeaders(activeDomain);
 
     try {
-        // HLS (.m3u8) manifest ve segment proxy
         if (req.query.proxyM3u8 && req.query.url) {
             const targetUrl = resolveUrl(req.query.url, activeDomain);
-            if (!targetUrl || REKLAM_URL_DESENI.test(targetUrl)) {
-                return res.status(400).send('Geçersiz veya engellenmiş yayın URL');
-            }
+            if (!targetUrl) return res.status(400).send('Geçersiz yayın URL');
 
             const referer = req.query.referer || `${activeDomain}/`;
             const kind = req.query.kind || 'auto';
@@ -229,51 +170,42 @@ module.exports = async (req, res) => {
             });
 
             if (isSeg) {
-                const contentType = resp.headers['content-type'] || 'video/mp2t';
-                res.setHeader('Content-Type', contentType);
+                res.setHeader('Content-Type', resp.headers['content-type'] || 'video/mp2t');
                 return res.status(200).send(Buffer.from(resp.data));
             }
 
-            const rewritten = rewriteM3u8Playlist(resp.data, targetUrl, referer);
             res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-            return res.status(200).send(rewritten);
+            return res.status(200).send(rewriteM3u8Playlist(resp.data, targetUrl, referer));
         }
 
-        // Sadece .m3u8 çözme (reklamlı iframe döndürmez)
         if (req.query.getStream && req.query.url) {
             const pageUrl = resolveUrl(req.query.url, activeDomain);
-            if (!pageUrl) {
-                return res.status(400).json({ basarili: false, message: 'Geçersiz url.' });
-            }
+            if (!pageUrl) return res.status(400).json({ basarili: false, message: 'Geçersiz url.' });
 
-            const cacheKey = `m3u8:${pageUrl}`;
+            const cacheKey = `stream:${pageUrl}`;
             const cached = getCache(cacheKey);
             if (cached && !cached.expired && req.query.refresh !== '1') {
                 return res.status(200).json({ ...cached.data, cached: true });
             }
 
-            const resolved = await resolveM3u8FromPage(pageUrl, activeDomain, 0);
-            if (!resolved || !resolved.m3u8Url) {
-                return res.status(200).json({
-                    basarili: false,
-                    type: 'hls',
-                    message: 'Doğrudan .m3u8 bulunamadı (yayın JS/token veya koruma arkasında olabilir).'
-                });
+            const resolved = await resolveStreamFromPage(pageUrl, activeDomain, 0);
+            if (!resolved) {
+                return res.status(200).json({ basarili: false, message: 'Yayın bulunamadı.' });
             }
 
             const payload = {
                 basarili: true,
-                type: 'hls',
-                m3u8Url: resolved.m3u8Url,
+                type: resolved.type,
+                streamUrl: resolved.streamUrl,
                 candidates: resolved.candidates,
-                proxyUrl: makeProxyUrl(resolved.m3u8Url, resolved.resolvedFrom, 'm3u8')
+                proxyUrl: resolved.type === 'hls'
+                    ? makeProxyUrl(resolved.streamUrl, resolved.resolvedFrom, 'm3u8')
+                    : null
             };
-
             setCache(cacheKey, payload);
             return res.status(200).json({ ...payload, cached: false });
         }
 
-        // Ana sayfadan maç/kanal listesi veya debug
         const listKey = `list:${activeDomain}`;
         const cachedList = getCache(listKey);
         if (cachedList && !cachedList.expired && req.query.debug !== '1' && req.query.refresh !== '1') {
@@ -287,31 +219,10 @@ module.exports = async (req, res) => {
         if (req.query.debug === '1') {
             const iframes = [];
             $('iframe').each((_, el) => {
-                iframes.push({
-                    src: $(el).attr('src') || '',
-                    dataSrc: $(el).attr('data-src') || ''
-                });
-            });
-
-            const matchedTexts = [];
-            $('a, button, li, div, span').each((_, el) => {
-                if (matchedTexts.length >= 25) return false;
-                const text = $(el).text().trim().replace(/\s+/g, ' ');
-                if (!text || text.length > 120) return;
-                if (/\b\d{2}:\d{2}\b|\b(bein|spor|tivibu|ssport|s sport|vs| - )\b/i.test(text)) {
-                    const dataUrl =
-                        $(el).attr('data-url') ||
-                        $(el).attr('data-href') ||
-                        $(el).attr('data-stream') ||
-                        $(el).attr('onclick') ||
-                        $(el).find('a').attr('href') ||
-                        '';
-                    matchedTexts.push({ tag: el.tagName, text, dataUrl });
-                }
+                iframes.push({ src: $(el).attr('src') || '', dataSrc: $(el).attr('data-src') || '' });
             });
 
             const m3u8Hits = extractM3u8Candidates(html, activeDomain).slice(0, 15);
-
             return res.status(200).json({
                 basarili: true,
                 domain: activeDomain,
@@ -319,8 +230,7 @@ module.exports = async (req, res) => {
                 htmlLength: html.length,
                 iframeCount: iframes.length,
                 iframes: iframes.slice(0, 10),
-                m3u8Hits,
-                matchedTexts
+                m3u8Hits
             });
         }
 
@@ -335,25 +245,19 @@ module.exports = async (req, res) => {
                 $(element).attr('data-stream');
             const title = $(element).text().trim().replace(/\s+/g, ' ');
             if (!href || title.length <= 3) return;
-            if (reklamMi(title, href)) return;
 
             const lower = normalizeText(title);
             const hasTime = /\b\d{2}:\d{2}\b/.test(title);
             const hasVs = /\s-\s|\sv\s|\bvs\b/i.test(lower);
             const isChannel = /\b(bein|spor|tivibu|s sport|ssport|smart spor|trt spor)\b/i.test(lower);
-
             if (!hasTime && !hasVs && !isChannel) return;
 
             const fullUrl = resolveUrl(href, activeDomain);
-            if (!fullUrl || REKLAM_URL_DESENI.test(fullUrl) || seen.has(fullUrl)) return;
+            if (!fullUrl || seen.has(fullUrl)) return;
             seen.add(fullUrl);
 
             const timeMatch = title.match(/\b\d{2}:\d{2}\b/);
-            maclar.push({
-                title,
-                time: timeMatch ? timeMatch[0] : 'CANLI',
-                pageUrl: fullUrl
-            });
+            maclar.push({ title, time: timeMatch ? timeMatch[0] : 'CANLI', pageUrl: fullUrl });
         });
 
         const payload = { basarili: true, domain: activeDomain, toplam: maclar.length, maclar };
@@ -361,13 +265,10 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ...payload, cached: false });
     } catch (error) {
         const fallbackKey = req.query.getStream && req.query.url
-            ? `m3u8:${resolveUrl(req.query.url, activeDomain)}`
+            ? `stream:${resolveUrl(req.query.url, activeDomain)}`
             : `list:${activeDomain}`;
         const fallback = getCache(fallbackKey);
-
-        if (fallback) {
-            return res.status(200).json({ ...fallback.data, cached: true, stale: true });
-        }
+        if (fallback) return res.status(200).json({ ...fallback.data, cached: true, stale: true });
 
         return res.status(500).json({
             basarili: false,
